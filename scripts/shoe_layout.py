@@ -13,7 +13,7 @@ from PIL import Image, ImageCms, ImageDraw, ImageFont, ImageOps, JpegImagePlugin
 
 from geometry import (
     ANGLES, DEFAULT_COPY, LAYOUTS, REFERENCE_SOURCES, composition, cover_photo,
-    iround, regular_photo,
+    heel_photo, iround, regular_photo,
 )
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
@@ -238,7 +238,10 @@ def build_jobs(inventory, mapping):
         if len(ids) != len(set(ids)):
             raise ValueError(f"{style} 同一张原片被分配到多个图位")
         files = {slot: candidates[number] for slot, number in slots.items() if number is not None}
-        jobs.append((style, files, requested.get("c6_crop", {})))
+        crops = {slot: requested.get(slot.lower() + "_crop", {}) for slot in ("C5", "C6")}
+        if any(not isinstance(crop, dict) for crop in crops.values()):
+            raise ValueError(f"{style} 的裁切参数须按方图、长图填写")
+        jobs.append((style, files, crops))
     if not jobs:
         raise ValueError("图位表没有款色")
     return jobs
@@ -309,7 +312,7 @@ def render(args):
                 try:
                     comp = None if exact else composition(photo, slot)
                 except ValueError:
-                    if slot != "C6":
+                    if slot not in {"C5", "C6"}:
                         raise
                     comp = None
             except (OSError, ValueError, ImageCms.PyCMSError) as error:
@@ -323,8 +326,10 @@ def render(args):
                         raise ValueError(logo_error)
                     if slot != "C1" and isinstance(footer, str):
                         raise ValueError(footer)
-                    if slot == "C6":
-                        canvas, plan = cover_photo(photo, layout, style, source, comp, overrides.get(layout.directory))
+                    if slot == "C5":
+                        canvas, plan = heel_photo(photo, layout, comp, overrides[slot].get(layout.directory))
+                    elif slot == "C6":
+                        canvas, plan = cover_photo(photo, layout, style, source, comp, overrides[slot].get(layout.directory))
                     else:
                         canvas, plan = regular_photo(photo, layout, slot, comp)
                     if slot == "C1":

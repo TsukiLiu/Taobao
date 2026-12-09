@@ -1,4 +1,4 @@
-"""Layout dimensions and crop plans for the user's production standard v1.1."""
+"""Layout plans with full-bleed source crops for C5 and C6."""
 from collections import Counter
 from dataclasses import dataclass
 from math import ceil, floor
@@ -17,7 +17,6 @@ REFERENCE_SOURCES = {
     "C2": ("11.271417.jpg", (5483, 7310), 9753690),
     "C3": ("11.271344.jpg", (4494, 5993), 4657792),
     "C4": ("11.271355.jpg", (4250, 6375), 4164807),
-    "C5": ("11.271357.jpg", (4030, 5373), 6230700),
 }
 C6_PRESETS = {
     "1ok": ("12.51884.jpg", (731, 186)),
@@ -45,7 +44,7 @@ LAYOUTS = (
         ((200, 564, 1196, 476), (372, 280, 812, 1000), (200, 596, 1200, 456),
          (200, 588, 1200, 436), (0, 276, 1308, 1020)),
         ((1639, 1639, -32, -19), (1386, 1848, 98, -173), (1558, 2077, 57, -259),
-         (1477, 2216, 27, -302), (1672, 2229, -6, -391)),
+         (1477, 2216, 27, -302)),
         1355, 0,
     ),
     Layout(
@@ -53,7 +52,7 @@ LAYOUTS = (
         ((140, 624, 844, 336), (224, 368, 660, 808), (140, 592, 844, 324),
          (140, 604, 844, 308), (0, 348, 1008, 792)),
         ((1157, 1157, -23, 212), (1125, 1500, 0, 0), (1100, 1467, 38, -10),
-         (1039, 1559, 18, -21), (1298, 1731, -10, -168)),
+         (1039, 1559, 18, -21)),
         1281, 1,
     ),
 )
@@ -191,18 +190,13 @@ def regular_photo(image, layout, slot, comp):
         left, top, right, bottom = comp.box
         w, h = right - left, bottom - top
         bx, by, bw, bh = layout.boxes[index]
-        if slot == "C5":
-            x, y = bx + bw, by
-            ax, ay = right, top
-            scale = min(bh / h, (layout.copy[0] - 26 - y) / h)
-        else:
-            x, y = bx + bw / 2, by + bh / 2
-            ax, ay = (left + right) / 2, (top + bottom) / 2
-            base = bh / h if slot == "C2" else bw / w
-            min_y = layout.logo[1] + layout.logo[2] * 0.17 + 26 if slot == "C1" else 18
-            max_y = height - 18 if slot == "C1" else layout.copy[0] - 26
-            scale = min(base, 2 * min(x - 18, width - x - 18) / w,
-                        2 * min(y - min_y, max_y - y) / h)
+        x, y = bx + bw / 2, by + bh / 2
+        ax, ay = (left + right) / 2, (top + bottom) / 2
+        base = bh / h if slot == "C2" else bw / w
+        min_y = layout.logo[1] + layout.logo[2] * 0.17 + 26 if slot == "C1" else 18
+        max_y = height - 18 if slot == "C1" else layout.copy[0] - 26
+        scale = min(base, 2 * min(x - 18, width - x - 18) / w,
+                    2 * min(y - min_y, max_y - y) / h)
         sw, sh = max(1, iround(image.width * scale)), max(1, iround(image.height * scale))
         x, y = iround(x - ax * sw / image.width), iround(y - ay * sh / image.height)
         background = comp.background
@@ -212,18 +206,81 @@ def regular_photo(image, layout, slot, comp):
     return result, {"scaled": [sw, sh], "offset": [x, y], "background": list(background)}
 
 
+def cover_size(image, layout, scale=0):
+    width, height = layout.size
+    scale = max(scale, width / image.width, height / image.height)
+    return max(width, iround(image.width * scale)), max(height, iround(image.height * scale))
+
+
+def explicit_crop(override, slot):
+    if not isinstance(override, list) or len(override) != 2 or any(type(value) is not int for value in override):
+        raise ValueError(f"{slot} 裁切起点须为两个整像素坐标")
+    return tuple(override)
+
+
+def crop_source(image, layout, slot, scaled_size, origin, warnings):
+    width, height = layout.size
+    sw, sh = scaled_size
+    x, y = origin
+    max_x, max_y = sw - width, sh - height
+    if not (0 <= x <= max_x and 0 <= y <= max_y):
+        raise ValueError(f"{slot} 裁切起点 {(x, y)} 超出原片内可移动范围 {(max_x, max_y)}")
+    crop = resize_photo(image, scaled_size).crop((x, y, x + width, y + height))
+    if "A" in crop.getbands() and crop.getchannel("A").getextrema() != (255, 255):
+        raise ValueError(f"{slot} 裁切区包含透明像素，需使用能覆盖整个画幅的原片或调整裁切")
+    return crop.convert("RGB"), {"scaled": [sw, sh], "crop": [x, y], "warnings": warnings}
+
+
+def heel_photo(image, layout, comp, override=None):
+    if comp is None:
+        if override is None:
+            raise ValueError("无法自动定位 C5，需查看原片并提供裁切起点")
+        return crop_source(image, layout, "C5", cover_size(image, layout),
+                           explicit_crop(override, "C5"), [])
+
+    left, top, right, bottom = comp.box
+    heel_width, heel_height = right - left, bottom - top
+    _, target_top, target_right, target_height = layout.boxes[4]
+    target_bottom = layout.copy[0] - 26
+    min_scale = max(layout.size[0] / image.width, layout.size[1] / image.height)
+    scale = min(target_height, target_bottom - target_top) / heel_height
+
+    # Start from the reference composition and protect the heel and footer space
+    # while keeping the crop entirely inside the resized source.
+    target_y, anchor_y = target_top, top
+    fit_width = target_right / heel_width
+    if fit_width > scale or min_scale > scale:
+        target_y, anchor_y = target_top + target_height / 2, (top + bottom) / 2
+        safe_height = 2 * min(target_y, target_bottom - target_y)
+        scale = min(max(scale, fit_width), safe_height / heel_height)
+
+    sw, sh = cover_size(image, layout, scale)
+    sx, sy = sw / image.width, sh / image.height
+    max_x, max_y = sw - layout.size[0], sh - layout.size[1]
+    min_y = clamp(ceil(bottom * sy - target_bottom), 0, max_y)
+    if override is None:
+        x = clamp(max(iround(right * sx - target_right), ceil(left * sx)), 0, max_x)
+        y = clamp(iround(anchor_y * sy - target_y), min_y, max_y)
+    else:
+        x, y = explicit_crop(override, "C5")
+
+    warnings = []
+    if left * sx > x + 2:
+        warnings.append("受原片范围限制，检查鞋身是否从画布左边裁入")
+    if right * sx > x + layout.size[0] or top * sy < y or bottom * sy - y >= layout.copy[0] - 12:
+        warnings.append("后跟接近成品边缘或标语，需复核裁切位置")
+    return crop_source(image, layout, "C5", (sw, sh), (x, y), warnings)
+
+
 def cover_photo(image, layout, style, source, comp, override=None):
     width, height = layout.size
-    scale = max(width / image.width, height / image.height)
-    sw, sh = max(width, iround(image.width * scale)), max(height, iround(image.height * scale))
+    sw, sh = cover_size(image, layout)
     sx, sy = sw / image.width, sh / image.height
     max_x, max_y = sw - width, sh - height
     toe = comp.toe_bottom * sy if comp and comp.toe_bottom else None
     warnings = []
     if override is not None:
-        if not isinstance(override, list) or len(override) != 2 or any(type(v) is not int for v in override):
-            raise ValueError("C6 裁切起点须为两个整像素坐标")
-        x, y = override
+        x, y = explicit_crop(override, "C6")
     elif (preset := C6_PRESETS.get(style)) and source.name.lower() == preset[0] and image.width * 3 == image.height * 2:
         x, y = 0, preset[1][layout.preset_index]
     else:
@@ -240,14 +297,9 @@ def cover_photo(image, layout, style, source, comp, override=None):
             keep_y = min((d - b) * sy * 0.35, height * 0.10)
             x = clamp(x, 0, max(0, floor(c * sx - keep_x)))
             y = clamp(y, min_y, max(min_y, floor(d * sy - keep_y)))
-    if not (0 <= x <= max_x and 0 <= y <= max_y):
-        raise ValueError(f"C6 裁切起点 {(x, y)} 超出可移动范围 {(max_x, max_y)}")
     if toe is not None and toe - y > layout.copy[0] - 12:
         warnings.append("主鞋最低点接近页脚，检查鞋尖与文字之间的距离")
     secondary = comp.secondary if comp else None
     if not secondary or secondary[2] * sx <= x or secondary[3] * sy <= y:
         warnings.append("自动分析未确认左上副鞋，请根据原片核对")
-    crop = resize_photo(image, (sw, sh)).crop((x, y, x + width, y + height))
-    if "A" in crop.getbands() and crop.getchannel("A").getextrema() != (255, 255):
-        raise ValueError("C6 裁切范围包含透明像素，请使用可完整覆盖画布的原片")
-    return crop.convert("RGB"), {"scaled": [sw, sh], "crop": [x, y], "warnings": warnings}
+    return crop_source(image, layout, "C6", (sw, sh), (x, y), warnings)

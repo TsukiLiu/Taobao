@@ -34,6 +34,6 @@ CLASSIC SILHOUETTE EVERGREEN SHOE STYLE  from  3UNBIND
 └── 处理记录.json
 ```
 
-C6 的两种画幅均从原片直接满版裁切。缺图和失败原因写入处理记录。需要 ZIP 时，在给 Agent 的指令里加一句“验收后打包 ZIP”，压缩包会保留款色和两种画幅的目录结构。
+C5、C6 的方图和长图都由原片等比缩放后裁切，四边满版，禁止留边或补边。C5 保留后跟，C6 保留主鞋前掌。缺图和失败原因写入处理记录。需要 ZIP 时，在给 Agent 的指令里加一句“验收后打包 ZIP”，压缩包会保留款色和两种画幅的目录结构。
 
 包内的 `references/production-standard.md` 是制作规范，`references/execution.md` 是 Agent 的执行说明。
