@@ -52,10 +52,11 @@ def open_photo(path):
         return color
 
 
-def contact_sheets(items, directory, prefix, columns=3):
+def contact_sheets(items, directory, prefix, columns=3, load_image=open_photo):
     paths = []
-    for page, offset in enumerate(range(0, len(items), 9), 1):
-        cells = items[offset:offset + 9]
+    page_size = 3 * columns
+    for page, offset in enumerate(range(0, len(items), page_size), 1):
+        cells = items[offset:offset + page_size]
         tile_w, tile_h = 335, 333
         rows = (len(cells) + columns - 1) // columns
         board = Image.new("RGB", (columns * tile_w, rows * tile_h), "#f0f0ec")
@@ -64,7 +65,7 @@ def contact_sheets(items, directory, prefix, columns=3):
         for index, (label, path) in enumerate(cells):
             x, y = index % columns * tile_w, index // columns * tile_h
             try:
-                photo = open_photo(path)
+                photo = load_image(path)
                 photo.thumbnail((tile_w - 18, tile_h - 42), Image.Resampling.LANCZOS)
                 location = (x + (tile_w - photo.width) // 2, y + (tile_h - 38 - photo.height) // 2)
                 board.paste(photo, location, photo.getchannel("A") if photo.mode == "RGBA" else None)
@@ -247,6 +248,35 @@ def build_jobs(inventory, mapping):
     return jobs
 
 
+def side_review(args):
+    jobs = build_jobs(read_json(args.inventory), read_json(args.mapping))
+    destination = args.work.resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    records, cells = [], []
+    slots = ("C1", "C3")
+
+    def load_side(path):
+        image = open_photo(path)
+        try:
+            left, top, right, bottom = composition(image, "C3").box
+        except ValueError:
+            return image
+        pad_x, pad_y = ceil((right - left) * 0.08), ceil((bottom - top) * 0.2)
+        return image.crop((max(0, int(left) - pad_x), max(0, int(top) - pad_y),
+                           min(image.width, ceil(right) + pad_x), min(image.height, ceil(bottom) + pad_y)))
+
+    for index, (style, files, _) in enumerate(jobs, 1):
+        record = {"number": index, "style": style, "sources": {slot: str(files[slot]) for slot in slots if slot in files}}
+        records.append(record)
+        if all(slot in files for slot in slots):
+            cells.extend((f"#{index:02}  {slot}  {files[slot].name}", files[slot]) for slot in slots)
+
+    sheets = contact_sheets(cells, destination, "side-review", columns=2, load_image=load_side)
+    result = destination / "side-review.json"
+    write_json(result, {"sheets": sheets, "styles": records})
+    print(result)
+
+
 def reference_match(source, image, slot):
     expected = REFERENCE_SOURCES.get(slot)
     return expected is not None and (source.name.lower(), image.size, source.stat().st_size) == expected
@@ -406,6 +436,10 @@ def parser():
     indexing.add_argument("--work", type=Path, required=True)
     indexing.add_argument("--logo", type=Path)
     indexing.set_defaults(handler=inspect)
+    sides = modes.add_parser("side-review", help="生成每款 C1 单鞋与 C3 双鞋原片的放大对照")
+    for flag in ("inventory", "mapping", "work"):
+        sides.add_argument("--" + flag, type=Path, required=True)
+    sides.set_defaults(handler=side_review)
     rendering = modes.add_parser("render", help="按 Agent 已核对的图位表导出")
     for flag in ("inventory", "mapping", "output"):
         rendering.add_argument("--" + flag, type=Path, required=True)

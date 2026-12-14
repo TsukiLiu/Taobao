@@ -26,7 +26,18 @@ python3 "$SKILL_DIR/scripts/shoe_layout.py" inspect "/原片目录" --work "/临
 
 `source` 使用清单中的原样值。`name` 可省略。先省略尚未确认的图位，继续处理其余照片。保持清单与原片一致。
 
-## 2. 生成 JPG
+## 2. 复核单鞋与双鞋
+
+```bash
+python3 "$SKILL_DIR/scripts/shoe_layout.py" side-review \
+  --inventory "/临时目录/inspect/inventory.json" \
+  --mapping "/临时目录/mapping.json" \
+  --work "/临时目录/side-review"
+```
+
+打开 `side-review.json` 列出的放大对照，逐款确认左列 C1 为单鞋正侧，右列 C3 为双鞋斜侧。同一行的两张原片用款色编号关联，款色和文件路径记录在 JSON 里。发现对调时修改当前款色的图位表，再看改好的配对。
+
+## 3. 生成 JPG
 
 ```bash
 python3 "$SKILL_DIR/scripts/shoe_layout.py" render \
@@ -41,7 +52,7 @@ python3 "$SKILL_DIR/scripts/shoe_layout.py" render \
 - C5、C6 两种画幅均为原片满版裁切。处理记录会列出实际缩放尺寸及裁切起点。需要微调时，在该款映射里加入 `c5_crop` 或 `c6_crop`，值为如 `{"方图": [0, 731], "长图": [0, 186]}` 的坐标表。根据对应图位的缩放尺寸选择坐标，裁切框须完整落在缩放后的原片内。
 - 背景特征不够明确、Logo 不可读、文案放不下，或 C5/C6 裁切区包含透明像素、超出原片时，脚本记录受影响的图位和理由，其余图位继续。缺图款不计为完成。
 
-## 3. 复核成品
+## 4. 复核成品
 
 ```bash
 python3 "$SKILL_DIR/scripts/shoe_layout.py" review "/实际批次目录" --work "/临时目录/review"
