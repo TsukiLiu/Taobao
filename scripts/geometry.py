@@ -144,12 +144,14 @@ def toe_edge(proxy, box):
     return sorted(edges)[int((len(edges) - 1) * 0.8)] if len(edges) >= 3 else bottom
 
 
-def composition(image, slot):
+def composition(image, slot, subject_box=None):
     proxy = image.convert("RGB")
     if "A" in image.getbands():
         proxy.paste(REFERENCE_BACKGROUND, (0, 0, *proxy.size), ImageChops.invert(image.getchannel("A")))
     proxy.thumbnail((360, 360), Image.Resampling.BICUBIC)
     background = dominant_background(proxy)
+    if subject_box and slot != "C6":
+        return Composition(subject_box, background)
     regions = foreground_regions(proxy, background)
     if not regions or regions[0].area < max(12, proxy.width * proxy.height * 0.003):
         raise ValueError("无法辨认鞋体轮廓，需要更清晰的原片")
@@ -165,7 +167,8 @@ def composition(image, slot):
         secondary = next((p for p in regions if p is not main and p.box[0] <= proxy.width * 0.32
                           and p.box[1] <= proxy.height * 0.35 and p.box[3] < main.box[3]
                           and p.area >= main.area * 0.045), None)
-        return Composition(to_source(main.box), background, toe_edge(proxy, main.box) * sy,
+        toe = subject_box[3] if subject_box else toe_edge(proxy, main.box) * sy
+        return Composition(to_source(main.box), background, toe,
                            to_source(secondary.box) if secondary else None)
 
     ratio = {"C2": 0.16, "C5": 0.25}.get(slot, 1)
@@ -189,8 +192,8 @@ def regular_photo(image, layout, slot, comp):
     else:
         left, top, right, bottom = comp.box
         w, h = right - left, bottom - top
-        bx, by, bw, bh = layout.boxes[index]
-        x, y = bx + bw / 2, by + bh / 2
+        _, by, bw, bh = layout.boxes[index]
+        x, y = width / 2, by + bh / 2
         ax, ay = (left + right) / 2, (top + bottom) / 2
         base = bh / h if slot == "C2" else bw / w
         min_y = layout.logo[1] + layout.logo[2] * 0.17 + 26 if slot == "C1" else 18
@@ -303,3 +306,40 @@ def cover_photo(image, layout, style, source, comp, override=None):
     if not secondary or secondary[2] * sx <= x or secondary[3] * sy <= y:
         warnings.append("自动分析未确认左上副鞋，请根据原片核对")
     return crop_source(image, layout, "C6", (sw, sh), (x, y), warnings)
+
+
+def assess_geometry(slot, layout, source_size, plan, subject_box, footer):
+    if subject_box is None:
+        plan.setdefault("warnings", []).append("未取得独立鞋体轮廓，需核对鞋体定位和文案间距")
+        return
+    width, height = layout.size
+    sw, sh = plan["scaled"]
+    dx, dy = plan["offset"] if "offset" in plan else [-v for v in plan["crop"]]
+    left, top, right, bottom = subject_box
+    left, right = left * sw / source_size[0] + dx, right * sw / source_size[0] + dx
+    top, bottom = top * sh / source_size[1] + dy, bottom * sh / source_size[1] + dy
+    checks = {"subject_box": [round(v, 1) for v in (left, top, right, bottom)]}
+    plan["checks"] = checks
+    warnings = plan.setdefault("warnings", [])
+    if slot in ("C1", "C2", "C3", "C4"):
+        offset = (left + right - width) / 2
+        checks["horizontal_offset_px"] = round(offset, 1)
+        if abs(offset) > width * 0.01:
+            warnings.append("鞋体中心偏离画布水平中心超过画宽 1%")
+    elif slot == "C5":
+        visible = max(0, min(width, right) - max(0, left))
+        checks["visible_width_ratio"] = round(visible / width, 4)
+        checks["heel_within_canvas"] = 0 < right < width and 0 <= top < bottom <= height
+        if not checks["heel_within_canvas"]:
+            warnings.append("后跟轮廓触及右侧边缘或超出画布，请核对完整性")
+        if abs(visible - layout.boxes[4][2]) > width * 0.03:
+            warnings.append("后跟鞋体宽度偏离参考占比超过 3 个百分点，请复核裁切")
+
+    if slot in ("C5", "C6"):
+        mask, (x, y) = footer
+        if glyphs := mask.getbbox():
+            glyph_left, glyph_top, glyph_right, glyph_bottom = glyphs
+            checks["footer_clearance_px"] = round(y + glyph_top - bottom, 1)
+            if (left < x + glyph_right and right > x + glyph_left
+                    and top < y + glyph_bottom and bottom > y + glyph_top):
+                warnings.append("鞋体外框与文案范围相交，需检查文字是否压到鞋身")
