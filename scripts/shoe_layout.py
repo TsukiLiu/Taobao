@@ -6,18 +6,22 @@ from io import BytesIO
 import json
 from math import ceil
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import zipfile
 
 from PIL import Image, ImageCms, ImageDraw, ImageFont, ImageOps, JpegImagePlugin
 
 from geometry import (
-    ANGLES, DEFAULT_COPY, LAYOUTS, REFERENCE_SOURCES, composition, cover_photo,
+    ANGLES, DEFAULT_COPY, LAYOUTS, REFERENCE_SOURCES, assess_geometry, composition, cover_photo,
     heel_photo, iround, regular_photo,
 )
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 FOOTER_FILES = {"方图": "footer-square.png", "长图": "footer-portrait.png"}
+OUTPUT_SLOTS = {"方图": (*ANGLES, "y"), "长图": tuple(ANGLES)}
+FILES_PER_STYLE = sum(len(slots) for slots in OUTPUT_SLOTS.values())
 SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
 JPEG_OPTIONS = {"format": "JPEG", "quality": 95, "subsampling": 0, "icc_profile": SRGB.tobytes()}
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png"}
@@ -52,25 +56,26 @@ def open_photo(path):
         return color
 
 
-def contact_sheets(items, directory, prefix, columns=3, load_image=open_photo):
+def contact_sheets(items, directory, prefix, columns=3, load_image=open_photo, *, tile_size=(335, 333)):
     paths = []
-    page_size = 3 * columns
+    page_size = columns * 3
     for page, offset in enumerate(range(0, len(items), page_size), 1):
         cells = items[offset:offset + page_size]
-        tile_w, tile_h = 335, 333
+        tile_w, tile_h = tile_size
         rows = (len(cells) + columns - 1) // columns
         board = Image.new("RGB", (columns * tile_w, rows * tile_h), "#f0f0ec")
         draw = ImageDraw.Draw(board)
         label_font = ImageFont.load_default(size=18)
         for index, (label, path) in enumerate(cells):
             x, y = index % columns * tile_w, index // columns * tile_h
-            try:
-                photo = load_image(path)
-                photo.thumbnail((tile_w - 18, tile_h - 42), Image.Resampling.LANCZOS)
-                location = (x + (tile_w - photo.width) // 2, y + (tile_h - 38 - photo.height) // 2)
-                board.paste(photo, location, photo.getchannel("A") if photo.mode == "RGBA" else None)
-            except (OSError, ValueError, ImageCms.PyCMSError):
-                draw.text((x + 16, y + 26), "Image could not be opened", fill="#323232", font=label_font)
+            if path is not None:
+                try:
+                    photo = load_image(path)
+                    photo.thumbnail((tile_w - 18, tile_h - 42), Image.Resampling.LANCZOS)
+                    location = (x + (tile_w - photo.width) // 2, y + (tile_h - 38 - photo.height) // 2)
+                    board.paste(photo, location, photo.getchannel("A") if photo.mode == "RGBA" else None)
+                except (OSError, ValueError, ImageCms.PyCMSError):
+                    draw.text((x + 16, y + 26), "Image could not be opened", fill="#323232", font=label_font)
             draw.text((x + tile_w // 2, y + tile_h - 23), label, anchor="mm", fill="#222222", font=label_font)
         target = directory / f"{prefix}-{page:02}.jpg"
         board.save(target, format="JPEG", quality=90)
@@ -242,7 +247,18 @@ def build_jobs(inventory, mapping):
         crops = {slot: requested.get(slot.lower() + "_crop", {}) for slot in ("C5", "C6")}
         if any(not isinstance(crop, dict) for crop in crops.values()):
             raise ValueError(f"{style} 的裁切参数须按方图、长图填写")
-        jobs.append((style, files, crops))
+        bboxes = requested.get("bboxes", {})
+        if not isinstance(bboxes, dict):
+            raise ValueError(f"{style} 的 bboxes 须按图位填写")
+        for slot, box in bboxes.items():
+            if slot not in files:
+                raise ValueError(f"{style} 的 {slot} 包围盒缺少对应原片")
+            if not isinstance(box, list) or len(box) != 4 or any(type(value) is not int for value in box):
+                raise ValueError(f"{style} 的 {slot} 包围盒须为四个整像素坐标")
+        note = requested.get("c6_note", "")
+        if not isinstance(note, str) or (note.strip() and "C6" not in files):
+            raise ValueError(f"{style} 的 c6_note 须说明已分配的 C6 原片")
+        jobs.append((style, files, crops, bboxes, note.strip()))
     if not jobs:
         raise ValueError("图位表没有款色")
     return jobs
@@ -265,7 +281,7 @@ def side_review(args):
         return image.crop((max(0, int(left) - pad_x), max(0, int(top) - pad_y),
                            min(image.width, ceil(right) + pad_x), min(image.height, ceil(bottom) + pad_y)))
 
-    for index, (style, files, _) in enumerate(jobs, 1):
+    for index, (style, files, *_options) in enumerate(jobs, 1):
         record = {"number": index, "style": style, "sources": {slot: str(files[slot]) for slot in slots if slot in files}}
         records.append(record)
         if all(slot in files for slot in slots):
@@ -275,6 +291,37 @@ def side_review(args):
     result = destination / "side-review.json"
     write_json(result, {"sheets": sheets, "styles": records})
     print(result)
+
+
+def angle_review(args):
+    jobs = build_jobs(read_json(args.inventory), read_json(args.mapping))
+    scratch = args.work.resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    records = []
+    for index, (style, files, *_options) in enumerate(jobs, 1):
+        slots = ("C1", "C3", "C5", "C6")
+        paths = {slot: files[slot] for slot in slots if slot in files}
+        pairs = [(f"{slot}  {paths[slot].name}" if slot in paths else slot, paths.get(slot)) for slot in slots]
+        sheets = contact_sheets(pairs, scratch, f"angles-{index:03}", columns=2, tile_size=(520, 520))
+        records.append({"name": style, "sources": {slot: str(path) for slot, path in paths.items()},
+                        "sheets": sheets})
+    path = scratch / "angle-review.json"
+    write_json(path, records)
+    print(path)
+
+
+def foreground_bounds(paths):
+    swift = shutil.which("swift") if sys.platform == "darwin" else None
+    if not swift or not paths:
+        return {}
+    try:
+        process = subprocess.run(
+            [swift, "-O", str(Path(__file__).with_name("subject_bounds.swift"))],
+            input=json.dumps(sorted(map(str, paths))), text=True, capture_output=True, check=True,
+        )
+        return json.loads(process.stdout)
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+        return {}
 
 
 def reference_match(source, image, slot):
@@ -327,20 +374,40 @@ def render(args):
         except (OSError, ValueError) as error:
             footers[layout.directory] = str(error)
     report = {"output": str(run), "styles": []}
+    sources = {source for _, files, _, bboxes, _ in jobs
+               for slot, source in files.items() if slot not in bboxes}
+    if sources:
+        print(f"检测 {len(sources)} 张原片的鞋体轮廓", flush=True)
+    masks = foreground_bounds(sources)
 
-    for style, files, overrides in jobs:
+    for style, files, overrides, bboxes, c6_note in jobs:
         record = {"name": style, "files": [], "issues": []}
+        if c6_note:
+            record["notes"] = {"C6": c6_note}
         report["styles"].append(record)
         for slot, label in ANGLES.items():
             if slot not in files:
-                record["issues"].append({"slot": slot, "reason": f"未确认{label}原片"})
+                record["issues"].append({
+                    "slot": slot, "reason": f"未确认{label}原片",
+                    "missing_outputs": [f"{layout.directory}/{slot}.jpg" for layout in LAYOUTS]
+                    + (["方图/y.jpg"] if slot == "C1" else []),
+                })
                 continue
             source = files[slot]
             try:
                 photo = open_photo(source)
-                exact = reference_match(source, photo, slot)
+                mask = masks.get(str(source))
+                box = bboxes.get(slot)
+                method = "manual" if box is not None else "estimated"
+                if box is None and mask and tuple(mask["size"]) == photo.size:
+                    box, method = mask["box"], "vision"
+                if box is not None:
+                    left, top, right, bottom = box
+                    if not (0 <= left < right <= photo.width and 0 <= top < bottom <= photo.height):
+                        raise ValueError(f"{slot} 包围盒超出原片范围")
+                exact = box is None and reference_match(source, photo, slot)
                 try:
-                    comp = None if exact else composition(photo, slot)
+                    comp = None if exact else composition(photo, slot, box)
                 except ValueError:
                     if slot not in {"C5", "C6"}:
                         raise
@@ -350,6 +417,7 @@ def render(args):
                 continue
             for layout in LAYOUTS:
                 path = run / style / layout.directory / f"{slot}.jpg"
+                y_canvas = None
                 try:
                     footer = footers.get(layout.directory, font_error)
                     if slot == "C1" and logo is None:
@@ -362,7 +430,11 @@ def render(args):
                         canvas, plan = cover_photo(photo, layout, style, source, comp, overrides[slot].get(layout.directory))
                     else:
                         canvas, plan = regular_photo(photo, layout, slot, comp)
+                    plan["subject_method"] = "reference" if exact else method
+                    assess_geometry(slot, layout, photo.size, plan, box, footer)
                     if slot == "C1":
+                        if layout.directory == "方图":
+                            y_canvas = canvas.copy()
                         draw_logo(canvas, layout, logo)
                     else:
                         mask, (left, top) = footer
@@ -376,8 +448,21 @@ def render(args):
                     path.unlink(missing_ok=True)
                     record["issues"].append({"slot": slot, "ratio": layout.directory,
                                              "source": str(source), "reason": str(error)})
-        record["file_check_passed"] = len(record["files"]) == 12 and not record["issues"]
-        print(f"{style}: {len(record['files'])}/12 张通过文件检查", flush=True)
+                    continue
+                if y_canvas is not None:
+                    y_path = path.with_name("y.jpg")
+                    try:
+                        y_canvas.save(y_path, **JPEG_OPTIONS)
+                        verify_photo(y_path, layout)
+                        record["files"].append({"slot": "y", "ratio": layout.directory,
+                                                "source": str(source), "path": str(y_path),
+                                                "plan": plan, "derived_from": "C1"})
+                    except (OSError, ValueError, ImageCms.PyCMSError) as error:
+                        y_path.unlink(missing_ok=True)
+                        record["issues"].append({"slot": "y", "ratio": layout.directory,
+                                                 "source": str(source), "reason": str(error)})
+        record["file_check_passed"] = len(record["files"]) == FILES_PER_STYLE and not record["issues"]
+        print(f"{style}: {len(record['files'])}/{FILES_PER_STYLE} 张通过文件检查", flush=True)
     write_json(run / "处理记录.json", report)
     print(run)
 
@@ -390,7 +475,8 @@ def review(args):
     all_sheets = []
     for number, record in enumerate(report["styles"], 1):
         for index, layout in enumerate(LAYOUTS, 1):
-            items = [(slot, batch / record["name"] / layout.directory / f"{slot}.jpg") for slot in ANGLES]
+            items = [(slot, batch / record["name"] / layout.directory / f"{slot}.jpg")
+                     for slot in OUTPUT_SLOTS[layout.directory]]
             items = [(slot, path) for slot, path in items if path.is_file()]
             if items:
                 all_sheets.append({"name": record["name"], "ratio": layout.directory,
@@ -410,7 +496,7 @@ def pack(args):
         for item in style["files"]:
             layout = layouts[item["ratio"]]
             slot = item["slot"]
-            if slot not in ANGLES:
+            if slot not in OUTPUT_SLOTS[layout.directory]:
                 raise ValueError("处理记录有无效的图位编号")
             file = run / name / layout.directory / f"{slot}.jpg"
             verify_photo(file, layout)
@@ -440,6 +526,10 @@ def parser():
     for flag in ("inventory", "mapping", "work"):
         sides.add_argument("--" + flag, type=Path, required=True)
     sides.set_defaults(handler=side_review)
+    angles = modes.add_parser("angle-review", help="生成 C1/C3 与 C5/C6 的放大对照")
+    for flag in ("inventory", "mapping", "work"):
+        angles.add_argument("--" + flag, type=Path, required=True)
+    angles.set_defaults(handler=angle_review)
     rendering = modes.add_parser("render", help="按 Agent 已核对的图位表导出")
     for flag in ("inventory", "mapping", "output"):
         rendering.add_argument("--" + flag, type=Path, required=True)
